@@ -1664,6 +1664,7 @@ impl AvifItem {
 
 #[derive(Default, Debug)]
 pub struct AvifContext {
+    grid: Option<PrimaryGrid>,
     /// Level of deviation from the specification before failing the parse
     strictness: ParseStrictness,
     /// Storage elements which can be located anywhere within the "file" identified by
@@ -1693,13 +1694,32 @@ pub struct AvifContext {
 }
 
 impl AvifContext {
+    /// Geometry of a supported primary image grid.
+    pub fn primary_grid(&self) -> Option<&GridLayout> {
+        self.grid.as_ref().map(|g| &g.layout)
+    }
+
+    /// Return the coded AV1 item for a row-major grid position.
+    pub fn grid_cell(&self, index: usize) -> Option<&[u8]> {
+        let grid = self.grid.as_ref()?;
+        let id = grid.order.get(index)?;
+        let cell = grid.cells.get(*grid.index.get(id)?)?.as_ref()?;
+        Some(self.item_as_slice(cell))
+    }
+
     pub fn primary_item_is_present(&self) -> bool {
         self.primary_item.is_some()
     }
 
+    fn primary_coded_item(&self) -> Option<&AvifItem> {
+        if self.grid.is_some() {
+            return None;
+        }
+        self.primary_item.as_ref()
+    }
+
     pub fn primary_item_coded_data(&self) -> Option<&[u8]> {
-        self.primary_item
-            .as_ref()
+        self.primary_coded_item()
             .map(|item| self.item_as_slice(item))
     }
 
@@ -1795,8 +1815,8 @@ impl AvifContext {
         }
     }
 
-    /// The `iloc` extents making up the item's payload, in payload order, or
-    /// `None` if the item isn't present.
+    /// The `iloc` extents of the primary coded payload, in payload order.
+    /// Absent and derived primary items have no standalone coded payload.
     ///
     /// The order matters: an `a1lx` documents layer sizes "in increasing order
     /// of spatial_id" within the item payload, so cutting the payload at those
@@ -1806,22 +1826,21 @@ impl AvifContext {
     /// What the offsets are relative to depends on
     /// [`AvifContext::primary_item_construction_method`].
     pub fn primary_item_extents(&self) -> Option<&[Extent]> {
-        Some(self.primary_item.as_ref()?.extents.as_slice())
+        Some(self.primary_coded_item()?.extents.as_slice())
     }
 
     pub fn alpha_item_extents(&self) -> Option<&[Extent]> {
         Some(self.alpha_item.as_ref()?.extents.as_slice())
     }
 
-    /// What the item's extents are offsets into, or `None` if the item isn't
-    /// present.
+    /// What the primary coded item's extents are offsets into, if present.
     ///
     /// MIAF (ISO 23000-22:2019) § 7.2.1.7 restricts `construction_method` to
     /// [`ConstructionMethod::File`] or [`ConstructionMethod::Idat`], but only
     /// the former lets a caller map an extent onto a file offset it can wait
     /// for.
     pub fn primary_item_construction_method(&self) -> Option<ConstructionMethod> {
-        Some(self.primary_item.as_ref()?.construction_method)
+        Some(self.primary_coded_item()?.construction_method)
     }
 
     pub fn alpha_item_construction_method(&self) -> Option<ConstructionMethod> {
@@ -2551,6 +2570,126 @@ impl AvifImageType {
 
 /// Read the contents of an AVIF file
 pub fn read_avif<T: Read>(f: &mut T, strictness: ParseStrictness) -> Result<AvifContext> {
+    read_avif_internal(f, strictness, false)
+}
+
+/// Read an AVIF file and expose supported opaque still grids.
+pub fn read_avif_with_grid<T: Read>(f: &mut T, strictness: ParseStrictness) -> Result<AvifContext> {
+    read_avif_internal(f, strictness, true)
+}
+
+#[derive(Debug, Default)]
+struct PrimaryGrid {
+    layout: GridLayout,
+    order: TryVec<ItemId>,
+    index: TryHashMap<ItemId, usize>,
+    cells: TryVec<Option<AvifItem>>,
+}
+
+/// Geometry of a row-major AVIF grid, in pixels for both canvas and cell dimensions.
+#[derive(Debug, Default)]
+pub struct GridLayout {
+    pub columns: u32,
+    pub rows: u32,
+    pub width: u32,
+    pub height: u32,
+    pub cell_width: u32,
+    pub cell_height: u32,
+}
+
+fn grid_colours(
+    props: &ItemPropertiesBox,
+    id: ItemId,
+) -> Result<(Option<&[u8]>, Option<&NclxColourInformation>)> {
+    let mut icc = None;
+    let mut nclx = None;
+    for prop in props
+        .get_multiple(id, |p| matches!(p, ItemProperty::Colour(_)))?
+        .iter()
+    {
+        match prop {
+            ItemProperty::Colour(ColourInformation::Icc(profile, _)) if icc.is_none() => {
+                icc = Some(profile.bytes.as_slice());
+            }
+            ItemProperty::Colour(ColourInformation::Nclx(value)) if nclx.is_none() => {
+                nclx = Some(value);
+            }
+            _ => return Err(Error::Unsupported("duplicate grid colour property")),
+        }
+    }
+    Ok((icc, nclx))
+}
+
+fn grid_extents(props: &ItemPropertiesBox, id: ItemId) -> Result<(u32, u32)> {
+    let transforms = props.get_multiple(id, |p| {
+        matches!(
+            p,
+            ItemProperty::Mirroring(_)
+                | ItemProperty::CleanAperture
+                | ItemProperty::Rotation(
+                    ImageRotation::D90 | ImageRotation::D180 | ImageRotation::D270
+                )
+                | ItemProperty::LayerSelection(_)
+                | ItemProperty::LayeredImageIndexing(_)
+                | ItemProperty::OperatingPointSelector
+                | ItemProperty::PixelAspectRatio(_)
+        )
+    })?;
+    if !transforms.is_empty() {
+        return Err(Error::Unsupported("unsupported grid presentation property"));
+    }
+    match props.get(id, BoxType::ImageSpatialExtentsProperty)? {
+        Some(ItemProperty::ImageSpatialExtents(p)) => Ok((p.image_width, p.image_height)),
+        _ => Err(Status::IspeMissing.into()),
+    }
+}
+
+impl PrimaryGrid {
+    fn finish(&mut self, d: &[u8], output: (u32, u32)) -> Result<()> {
+        let (width, height) = match d {
+            [0, flags, _, _, w0, w1, h0, h1] if flags & 1 == 0 => (
+                u16::from_be_bytes([*w0, *w1]).into(),
+                u16::from_be_bytes([*h0, *h1]).into(),
+            ),
+            [0, flags, _, _, w0, w1, w2, w3, h0, h1, h2, h3] if flags & 1 == 1 => (
+                u32::from_be_bytes([*w0, *w1, *w2, *w3]),
+                u32::from_be_bytes([*h0, *h1, *h2, *h3]),
+            ),
+            _ => return Err(Error::Unsupported("unsupported image grid descriptor")),
+        };
+        let columns = u32::from(d[3]) + 1;
+        let rows = u32::from(d[2]) + 1;
+        let cell = &self.layout;
+        let covers = |count: u32, size: u32, output: u32| {
+            let extent = u64::from(count) * u64::from(size);
+            extent - u64::from(size) < u64::from(output) && u64::from(output) <= extent
+        };
+        let canvas_pixels = u64::from(width) * u64::from(height);
+        let cell_pixels = u64::from(cell.cell_width) * u64::from(cell.cell_height);
+        const MAX_IMAGE_PIXELS: u64 = 16_777_216;
+        if canvas_pixels > MAX_IMAGE_PIXELS
+            || cell_pixels > MAX_IMAGE_PIXELS
+            || cell_pixels.saturating_mul(u64::from(columns * rows)) > 32_000_000
+            || self.order.len() != (columns * rows) as usize
+            || output != (width, height)
+            || !covers(columns, cell.cell_width, width)
+            || !covers(rows, cell.cell_height, height)
+        {
+            return Err(Error::Unsupported("inconsistent grid geometry"));
+        }
+        self.layout.columns = columns;
+        self.layout.rows = rows;
+        self.layout.width = width;
+        self.layout.height = height;
+        Ok(())
+    }
+}
+
+fn read_avif_internal<T: Read>(
+    f: &mut T,
+    strictness: ParseStrictness,
+    want_grid: bool,
+) -> Result<AvifContext> {
     debug!("read_avif(strictness: {strictness:?})");
 
     let mut f = OffsetReader::new(f);
@@ -2719,19 +2858,84 @@ pub fn read_avif<T: Read>(f: &mut T, strictness: ParseStrictness) -> Result<Avif
     debug!("alpha_item_id: {alpha_item_id:?}");
     let mut primary_item = None;
     let mut alpha_item = None;
+    let mut grid = None;
+    if want_grid
+        && alpha_item_id.is_none()
+        && image_sequence.is_none()
+        && item_infos.iter().any(|i| {
+            Some(i.item_id) == primary_item_id && i.item_type == u32::from_be_bytes(*b"grid")
+        })
+    {
+        let mut g = PrimaryGrid::default();
+        for r in item_references
+            .iter()
+            .filter(|r| Some(r.from_item_id) == primary_item_id && r.item_type == b"dimg")
+        {
+            if g.order.len() >= 2048 {
+                return Err(Error::Unsupported("grid exceeds cell count limit"));
+            }
+            g.order.push(r.to_item_id)?;
+            if g.index.get(&r.to_item_id).is_none() {
+                g.index.insert(r.to_item_id, g.cells.len())?;
+                g.cells.push(None)?;
+            }
+        }
+        if item_references.iter().any(|r| {
+            r.item_type == b"auxl"
+                && g.index.get(&r.to_item_id).is_some()
+                && item_properties.is_alpha(r.from_item_id)
+        }) {
+            return Err(Error::Unsupported("grid cell has auxiliary alpha"));
+        }
+        for info in item_infos
+            .iter()
+            .filter(|i| g.index.get(&i.item_id).is_some())
+        {
+            if info.item_type != u32::from_be_bytes(*b"av01") {
+                return Err(Error::Unsupported("grid requires coded AV1 cells"));
+            }
+        }
+        grid = Some(g);
+    }
 
+    let extracting_grid = grid.is_some();
     // store data or record location of relevant items
     for (item_id, loc) in iloc_items {
         let item = if Some(item_id) == primary_item_id {
             &mut primary_item
         } else if Some(item_id) == alpha_item_id {
             &mut alpha_item
+        } else if let Some(cell) = grid.as_mut().and_then(|g| {
+            let index = *g.index.get(&item_id)?;
+            g.cells.get_mut(index)
+        }) {
+            cell
         } else {
             continue;
         };
 
         assert!(item.is_none());
 
+        if extracting_grid
+            && Some(item_id) == primary_item_id
+            && !matches!(
+                loc.extents.as_slice(),
+                [Extent::WithLength { len: 8 | 12, .. } | Extent::ToEnd { .. }]
+            )
+        {
+            return Err(Error::Unsupported("unsupported grid descriptor size"));
+        }
+        if extracting_grid
+            && (loc.extents.len() != 1
+                || !matches!(
+                    loc.construction_method,
+                    ConstructionMethod::File | ConstructionMethod::Idat
+                ))
+        {
+            return Err(Error::Unsupported(
+                "grid requires one file or idat extent per item",
+            ));
+        }
         // If our item is spread over multiple extents, we'll need to copy it
         // into a contiguous buffer. Otherwise, we can just store the extent
         // and return a pointer into the mdat/idat later to avoid the copy.
@@ -2928,10 +3132,56 @@ pub fn read_avif<T: Read>(f: &mut T, strictness: ParseStrictness) -> Result<Avif
         Ok(())
     };
 
+    let grid_descriptor = if let Some(g) = &mut grid {
+        let primary_id = primary_item.as_ref().ok_or(Status::IlocNotFound)?.id;
+        let (grid_icc, grid_nclx) = grid_colours(&item_properties, primary_id)?;
+        let mut expected_format = None;
+        for cell in g.cells.iter_mut() {
+            check_image_item(cell)?;
+            let id = cell.as_ref().ok_or(Status::IlocNotFound)?.id;
+            let (icc, nclx) = grid_colours(&item_properties, id)?;
+            if (icc.is_some() && icc != grid_icc) || (nclx.is_some() && nclx != grid_nclx) {
+                return Err(Error::Unsupported(
+                    "cell colour properties differ from grid",
+                ));
+            }
+            let Some(ItemProperty::AV1Config(cfg)) =
+                item_properties.get(id, BoxType::AV1CodecConfigurationBox)?
+            else {
+                return Err(Status::Av1cMissing.into());
+            };
+            let header = cfg
+                .raw_config
+                .get(..3)
+                .ok_or(Error::Unsupported("short AV1 configuration"))?;
+            let format = (header[1] >> 5, header[2] & 0x7f);
+            if header[2] & 0x70 != 0 || expected_format.is_some_and(|fmt| fmt != format) {
+                return Err(Error::Unsupported(
+                    "grid cells require a common 8-bit colour format",
+                ));
+            }
+            expected_format = Some(format);
+            let dims = grid_extents(&item_properties, id)?;
+            if g.layout.cell_width == 0 {
+                (g.layout.cell_width, g.layout.cell_height) = dims;
+            }
+            if dims != (g.layout.cell_width, g.layout.cell_height) || dims.0 == 0 || dims.1 == 0 {
+                return Err(Error::Unsupported("inconsistent grid cell dimensions"));
+            }
+        }
+        let item = primary_item.take().ok_or(Status::IlocNotFound)?;
+        if item_properties.forbidden_items.contains(&item.id) {
+            return Err(Error::Unsupported("unsupported essential property on grid"));
+        }
+        Some(item)
+    } else {
+        None
+    };
     check_image_item(&mut primary_item)?;
     check_image_item(&mut alpha_item)?;
 
-    Ok(AvifContext {
+    let mut context = AvifContext {
+        grid: None,
         strictness,
         media_storage,
         item_data_box,
@@ -2942,7 +3192,34 @@ pub fn read_avif<T: Read>(f: &mut T, strictness: ParseStrictness) -> Result<Avif
         major_brand,
         sequence: image_sequence,
         unsupported_features,
-    })
+    };
+    if let (Some(mut g), Some(desc)) = (grid, grid_descriptor) {
+        g.finish(
+            context.item_as_slice(&desc),
+            grid_extents(&context.item_properties, desc.id)?,
+        )?;
+        let mut remaining_bytes = 64 * 1024 * 1024usize;
+        for id in g.order.iter() {
+            let cell = g
+                .index
+                .get(id)
+                .and_then(|i| g.cells.get(*i))
+                .and_then(Option::as_ref)
+                .ok_or(Status::IlocNotFound)?;
+            let bytes = context.item_as_slice(cell);
+            if bytes.is_empty() {
+                return Err(Error::Unsupported("empty grid cell"));
+            }
+            remaining_bytes = remaining_bytes
+                .checked_sub(bytes.len())
+                .ok_or(Error::Unsupported("grid exceeds coded byte limit"))?;
+        }
+        context.grid = Some(g);
+        // Keep the derived item's colour and spatial metadata. Its descriptor
+        // is not an AV1 sample, so primary_item_coded_data omits it.
+        context.primary_item = Some(desc);
+    }
+    Ok(context)
 }
 
 /// Parse a metadata box in the context of an AVIF
@@ -4136,7 +4413,7 @@ fn read_pixi<T: Read>(src: &mut BMFFBox<T>) -> Result<PixelInformation> {
 ///
 /// [Rec. ITU-T H.273]: https://www.itu.int/rec/T-REC-H.273-201612-I/en
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct NclxColourInformation {
     pub colour_primaries: u8,
     pub transfer_characteristics: u8,
