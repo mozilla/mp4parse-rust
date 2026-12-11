@@ -1,4 +1,4 @@
-use mp4parse::{read_avif, read_avif_with_grid, ParseStrictness};
+use mp4parse::{read_avif, read_avif_with_grid, Error, ParseStrictness};
 
 #[test]
 fn cropped_grid_uses_descriptor_dimensions_and_reference_order() {
@@ -80,4 +80,43 @@ fn descriptor_width_matches_its_spatial_extents() {
     assert!(read_avif_with_grid(&mut &input[..], ParseStrictness::Normal).is_ok());
     input[descriptor + 4..descriptor + 8].copy_from_slice(&240u32.to_be_bytes());
     assert!(read_avif_with_grid(&mut &input[..], ParseStrictness::Normal).is_err());
+}
+
+#[test]
+fn grid_accepts_2048_positions() {
+    let mut input = include_bytes!("grid-2048-positions.avif").as_slice();
+    let context = read_avif_with_grid(&mut input, ParseStrictness::Normal).unwrap();
+    let layout = context.primary_grid().unwrap();
+    assert_eq!((layout.columns, layout.rows), (64, 32));
+    for index in 0..2048 {
+        assert!(!context.grid_cell(index).unwrap().is_empty());
+    }
+    assert_ne!(context.grid_cell(0), context.grid_cell(2047));
+    assert!(context.grid_cell(2048).is_none());
+}
+
+#[test]
+fn grid_rejects_2050_positions() {
+    // 41 x 50 is the first representable grid size above 2048 positions.
+    let mut input = include_bytes!("grid-2050-positions.avif").as_slice();
+    assert!(matches!(
+        read_avif_with_grid(&mut input, ParseStrictness::Normal),
+        Err(Error::Unsupported("grid exceeds cell count limit"))
+    ));
+}
+
+#[test]
+fn grid_counts_positions_that_share_one_tile() {
+    let mut at_limit = include_bytes!("grid-2048-positions-one-tile.avif").as_slice();
+    let context = read_avif_with_grid(&mut at_limit, ParseStrictness::Normal).unwrap();
+    let tile = context.grid_cell(0).unwrap();
+    assert!(!tile.is_empty());
+    assert_eq!(context.grid_cell(2047), Some(tile));
+    assert!(context.grid_cell(2048).is_none());
+
+    let mut over_limit = include_bytes!("grid-2050-positions-one-tile.avif").as_slice();
+    assert!(matches!(
+        read_avif_with_grid(&mut over_limit, ParseStrictness::Normal),
+        Err(Error::Unsupported("grid exceeds cell count limit"))
+    ));
 }
