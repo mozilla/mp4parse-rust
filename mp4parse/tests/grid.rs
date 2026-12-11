@@ -43,6 +43,23 @@ fn cropped_grid_uses_descriptor_dimensions_and_reference_order() {
 }
 
 #[test]
+fn grid_requires_matching_cell_icc_profiles() {
+    // Only the last tile's ICC property association differs between the fixtures.
+    let mut matching = include_bytes!("grid-cell-icc-match.avif").as_slice();
+    let context = read_avif_with_grid(&mut matching, ParseStrictness::Normal).unwrap();
+    assert!(context.primary_grid().is_some());
+    assert!(context.grid_cell(3).is_some());
+
+    let mut mismatched = include_bytes!("grid-cell-icc-mismatch.avif").as_slice();
+    assert!(matches!(
+        read_avif_with_grid(&mut mismatched, ParseStrictness::Normal),
+        Err(Error::Unsupported(
+            "cell colour properties differ from grid"
+        ))
+    ));
+}
+
+#[test]
 fn ordinary_image_keeps_its_primary_payload() {
     let input = include_bytes!("../../mp4parse_capi/tests/no_edts.avif").as_slice();
     let before = read_avif(&mut &*input, ParseStrictness::Normal).unwrap();
