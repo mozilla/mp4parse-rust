@@ -827,30 +827,57 @@ pub unsafe extern "C" fn mp4parse_get_track_count(
     Mp4parseStatus::Ok
 }
 
+/// Check both pointers before touching the output and keep the borrows local.
+///
+/// # Safety
+///
+/// For non-null arguments, the caller must provide exclusive access to a
+/// valid parser and separate, aligned storage writable for one T.
+unsafe fn with_parser_info<T: Default>(
+    parser: *mut Mp4parseParser,
+    info: *mut T,
+    fill: impl FnOnce(&mut Mp4parseParser, &mut T) -> Mp4parseStatus,
+) -> Mp4parseStatus {
+    if parser.is_null() || info.is_null() {
+        return Mp4parseStatus::BadArg;
+    }
+
+    // The caller may provide uninitialized storage. Write the default before
+    // forming a reference, even if the metadata lookup will return an error.
+    let (parser, info) = unsafe {
+        info.write(T::default());
+        (&mut *parser, &mut *info)
+    };
+    fill(parser, info)
+}
+
 /// Fill the supplied `Mp4parseTrackInfo` with metadata for `track`.
 ///
 /// # Safety
 ///
-/// This function is unsafe because it dereferences the the parser and info raw
-/// pointers passed to it. Callers should ensure the parser pointer points to a
-/// valid `Mp4parseParser` and that the info pointer points to a valid
-/// `Mp4parseTrackInfo`.
+/// Unless either pointer is null, the caller must provide exclusive access
+/// to a valid `Mp4parseParser` and separate, aligned storage for one
+/// `Mp4parseTrackInfo`. The output need not be initialized.
 #[no_mangle]
 pub unsafe extern "C" fn mp4parse_get_track_info(
     parser: *mut Mp4parseParser,
     track_index: u32,
     info: *mut Mp4parseTrackInfo,
 ) -> Mp4parseStatus {
-    if parser.is_null() || info.is_null() {
-        return Mp4parseStatus::BadArg;
+    unsafe {
+        with_parser_info(parser, info, |parser, info| {
+            get_track_info(parser, track_index, info)
+        })
     }
+}
 
-    // Initialize fields to default values to ensure all fields are always valid.
-    *info = Default::default();
-
-    let context = (*parser).context_mut();
+fn get_track_info(
+    parser: &Mp4parseParser,
+    track_index: u32,
+    info: &mut Mp4parseTrackInfo,
+) -> Mp4parseStatus {
+    let context = parser.context();
     let track_index: usize = track_index as usize;
-    let info: &mut Mp4parseTrackInfo = &mut *info;
 
     if track_index >= context.tracks.len() {
         return Mp4parseStatus::BadArg;
@@ -921,24 +948,20 @@ pub unsafe extern "C" fn mp4parse_get_track_info(
 ///
 /// # Safety
 ///
-/// This function is unsafe because it dereferences the the parser and info raw
-/// pointers passed to it. Callers should ensure the parser pointer points to a
-/// valid `Mp4parseParser` and that the info pointer points to a valid
-/// `Mp4parseTrackAudioInfo`.
+/// Unless either pointer is null, the caller must provide exclusive access
+/// to a valid `Mp4parseParser` and separate, aligned storage for one
+/// `Mp4parseTrackAudioInfo`. The output need not be initialized.
 #[no_mangle]
 pub unsafe extern "C" fn mp4parse_get_track_audio_info(
     parser: *mut Mp4parseParser,
     track_index: u32,
     info: *mut Mp4parseTrackAudioInfo,
 ) -> Mp4parseStatus {
-    if parser.is_null() || info.is_null() {
-        return Mp4parseStatus::BadArg;
+    unsafe {
+        with_parser_info(parser, info, |parser, info| {
+            get_track_audio_info(parser, track_index, info).into()
+        })
     }
-
-    // Initialize fields to default values to ensure all fields are always valid.
-    *info = Default::default();
-
-    get_track_audio_info(&mut *parser, track_index, &mut *info).into()
 }
 
 fn apply_flac_stream_info(
@@ -1158,24 +1181,20 @@ fn get_track_audio_info(
 ///
 /// # Safety
 ///
-/// This function is unsafe because it dereferences the the parser and info raw
-/// pointers passed to it. Callers should ensure the parser pointer points to a
-/// valid `Mp4parseParser` and that the info pointer points to a valid
-/// `Mp4parseTrackVideoInfo`.
+/// Unless either pointer is null, the caller must provide exclusive access
+/// to a valid `Mp4parseParser` and separate, aligned storage for one
+/// `Mp4parseTrackVideoInfo`. The output need not be initialized.
 #[no_mangle]
 pub unsafe extern "C" fn mp4parse_get_track_video_info(
     parser: *mut Mp4parseParser,
     track_index: u32,
     info: *mut Mp4parseTrackVideoInfo,
 ) -> Mp4parseStatus {
-    if parser.is_null() || info.is_null() {
-        return Mp4parseStatus::BadArg;
+    unsafe {
+        with_parser_info(parser, info, |parser, info| {
+            mp4parse_get_track_video_info_safe(parser, track_index, info).into()
+        })
     }
-
-    // Initialize fields to default values to ensure all fields are always valid.
-    *info = Default::default();
-
-    mp4parse_get_track_video_info_safe(&mut *parser, track_index, &mut *info).into()
 }
 
 fn mp4parse_get_track_video_info_safe(
@@ -1765,26 +1784,19 @@ fn get_indice_table(
 ///
 /// # Safety
 ///
-/// This function is unsafe because it dereferences the the parser and
-/// info raw pointers passed to it. Callers should ensure the parser
-/// pointer points to a valid `Mp4parseParser` and that the info pointer points
-/// to a valid `Mp4parseFragmentInfo`.
+/// Unless either pointer is null, the caller must provide exclusive access
+/// to a valid `Mp4parseParser` and separate, aligned storage for one
+/// `Mp4parseFragmentInfo`. The output need not be initialized.
 #[no_mangle]
 pub unsafe extern "C" fn mp4parse_get_fragment_info(
     parser: *mut Mp4parseParser,
     info: *mut Mp4parseFragmentInfo,
 ) -> Mp4parseStatus {
-    if parser.is_null() || info.is_null() {
-        return Mp4parseStatus::BadArg;
-    }
+    unsafe { with_parser_info(parser, info, |parser, info| get_fragment_info(parser, info)) }
+}
 
-    // Initialize fields to default values to ensure all fields are always valid.
-    *info = Default::default();
-
-    let context = (*parser).context();
-    let info: &mut Mp4parseFragmentInfo = &mut *info;
-
-    info.fragment_duration = 0;
+fn get_fragment_info(parser: &Mp4parseParser, info: &mut Mp4parseFragmentInfo) -> Mp4parseStatus {
+    let context = parser.context();
 
     let duration = match context.mvex {
         Some(ref mvex) => mvex.fragment_duration,
@@ -1854,23 +1866,19 @@ pub unsafe extern "C" fn mp4parse_is_fragmented(
 ///
 /// # Safety
 ///
-/// This function is unsafe because it dereferences the the parser and
-/// info raw pointers passed to it. Callers should ensure the parser
-/// pointer points to a valid `Mp4parseParser` and that the fragmented pointer
-/// points to a valid `Mp4parsePsshInfo`.
+/// Unless either pointer is null, the caller must provide exclusive access
+/// to a valid `Mp4parseParser` and separate, aligned storage for one
+/// `Mp4parsePsshInfo`. The output need not be initialized.
 #[no_mangle]
 pub unsafe extern "C" fn mp4parse_get_pssh_info(
     parser: *mut Mp4parseParser,
     info: *mut Mp4parsePsshInfo,
 ) -> Mp4parseStatus {
-    if parser.is_null() || info.is_null() {
-        return Mp4parseStatus::BadArg;
+    unsafe {
+        with_parser_info(parser, info, |parser, info| {
+            get_pssh_info(parser, info).into()
+        })
     }
-
-    // Initialize fields to default values to ensure all fields are always valid.
-    *info = Default::default();
-
-    get_pssh_info(&mut *parser, &mut *info).into()
 }
 
 fn get_pssh_info(
@@ -2092,6 +2100,58 @@ fn minimal_mp4_get_track_cout() {
 }
 
 #[test]
+fn track_info_checks_both_pointers_before_writing() {
+    let mut info = Mp4parseTrackInfo {
+        track_id: 42,
+        ..Default::default()
+    };
+    unsafe {
+        assert_eq!(
+            mp4parse_get_track_info(std::ptr::null_mut(), 0, &mut info),
+            Mp4parseStatus::BadArg
+        );
+        assert_eq!(info.track_id, 42);
+
+        let parser = parse_minimal_mp4();
+        assert_eq!(
+            mp4parse_get_track_info(parser, 0, std::ptr::null_mut()),
+            Mp4parseStatus::BadArg
+        );
+        mp4parse_free(parser);
+    }
+}
+
+#[test]
+fn fragment_info_initializes_output_on_error() {
+    let parser = parse_minimal_mp4();
+    let mut info = Mp4parseFragmentInfo {
+        fragment_duration: 123,
+        time_scale: 1000,
+    };
+    assert_eq!(Mp4parseStatus::Invalid, unsafe {
+        mp4parse_get_fragment_info(parser, &mut info)
+    });
+    assert_eq!(info.fragment_duration, 0);
+    assert_eq!(info.time_scale, 0);
+    unsafe { mp4parse_free(parser) };
+}
+
+#[test]
+fn minimal_mp4_get_pssh_info_without_pssh_boxes() {
+    let parser = parse_minimal_mp4();
+    let mut info = std::mem::MaybeUninit::uninit();
+    assert_eq!(Mp4parseStatus::Ok, unsafe {
+        mp4parse_get_pssh_info(parser, info.as_mut_ptr())
+    });
+    // A successful call initializes the output even when there are no boxes.
+    let info = unsafe { info.assume_init() };
+    assert_eq!(info.data.length, 0);
+    assert!(info.data.data.is_null());
+    assert!(info.data.indices.is_null());
+    unsafe { mp4parse_free(parser) };
+}
+
+#[test]
 fn minimal_mp4_get_track_info() {
     let parser = parse_minimal_mp4();
 
@@ -2186,13 +2246,14 @@ fn flac_streaminfo_sample_rate_overrides_sample_entry_rate() {
 }
 
 #[test]
-fn minimal_mp4_get_track_info_invalid_track_number() {
+fn invalid_track_number_clears_previous_results() {
     let parser = parse_minimal_mp4();
 
-    let mut info = Mp4parseTrackInfo {
-        track_type: Mp4parseTrackType::Video,
-        ..Default::default()
-    };
+    let mut info = Mp4parseTrackInfo::default();
+    assert_eq!(Mp4parseStatus::Ok, unsafe {
+        mp4parse_get_track_info(parser, 1, &mut info)
+    });
+    assert_eq!(info.track_type, Mp4parseTrackType::Audio);
     assert_eq!(Mp4parseStatus::BadArg, unsafe {
         mp4parse_get_track_info(parser, 3, &mut info)
     });
@@ -2202,18 +2263,28 @@ fn minimal_mp4_get_track_info_invalid_track_number() {
     assert_eq!(info.media_time, 0);
 
     let mut video = Mp4parseTrackVideoInfo::default();
+    assert_eq!(Mp4parseStatus::Ok, unsafe {
+        mp4parse_get_track_video_info(parser, 0, &mut video)
+    });
+    assert!(!video.sample_info.is_null());
     assert_eq!(Mp4parseStatus::BadArg, unsafe {
         mp4parse_get_track_video_info(parser, 3, &mut video)
     });
     assert_eq!(video.display_width, 0);
     assert_eq!(video.display_height, 0);
     assert_eq!(video.sample_info_count, 0);
+    assert!(video.sample_info.is_null());
 
     let mut audio = Default::default();
+    assert_eq!(Mp4parseStatus::Ok, unsafe {
+        mp4parse_get_track_audio_info(parser, 1, &mut audio)
+    });
+    assert!(!audio.sample_info.is_null());
     assert_eq!(Mp4parseStatus::BadArg, unsafe {
         mp4parse_get_track_audio_info(parser, 3, &mut audio)
     });
     assert_eq!(audio.sample_info_count, 0);
+    assert!(audio.sample_info.is_null());
 
     unsafe {
         mp4parse_free(parser);
