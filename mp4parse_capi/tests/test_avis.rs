@@ -354,3 +354,37 @@ fn empty_avif_byte_slices_use_null_pointers() {
         mp4parse_avif_free(parser);
     }
 }
+
+#[test]
+fn cropped_grid_exposes_ordered_cells_to_c() {
+    unsafe {
+        let (parser, info) = parse_file_and_get_info("../mp4parse/tests/opaque-grid-edge.avif");
+        assert!(info.has_primary_item);
+        assert!(!info.primary_item_is_file_construction);
+        assert_eq!(info.primary_item_extents.length, 0);
+        assert!(info.primary_item_extents.extents.is_null());
+        let grid = mp4parse_avif_get_grid(parser);
+        assert_eq!(
+            (grid.columns, grid.rows, grid.cell_width, grid.cell_height),
+            (2, 2, 64, 64)
+        );
+        let mut parts = Vec::new();
+        for i in 0..4 {
+            let mut data = Mp4parseByteData::default();
+            assert_eq!(
+                mp4parse_avif_get_grid_cell(parser, i, &mut data),
+                Mp4parseStatus::Ok
+            );
+            assert!(data.length > 0 && !data.data.is_null());
+            parts.push(std::slice::from_raw_parts(data.data, data.length).to_vec());
+        }
+        assert_ne!(parts[0], parts[1]);
+        let mut data = Mp4parseByteData::default();
+        assert_eq!(
+            mp4parse_avif_get_grid_cell(parser, 4, &mut data),
+            Mp4parseStatus::Invalid
+        );
+        assert!(data.data.is_null() && data.length == 0);
+        mp4parse_avif_free(parser);
+    }
+}

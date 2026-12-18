@@ -660,7 +660,7 @@ impl ContextParser for Mp4parseAvifParser {
     }
 
     fn read<T: Read>(io: &mut T, strictness: ParseStrictness) -> mp4parse::Result<Self::Context> {
-        let r = mp4parse::read_avif(io, strictness);
+        let r = mp4parse::read_avif_with_grid(io, strictness);
         if r.is_err() {
             log::debug!("{r:?}");
         }
@@ -1596,6 +1596,58 @@ pub unsafe extern "C" fn mp4parse_avif_get_image(
         Mp4parseStatus::Ok
     } else {
         Mp4parseStatus::Invalid
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Mp4parseAvifGrid {
+    pub columns: u32,
+    pub rows: u32,
+    pub cell_width: u32,
+    pub cell_height: u32,
+}
+
+/// Return zero dimensions for an ordinary image or image sequence.
+///
+/// # Safety
+/// A non-null parser must be a live parser created by `mp4parse_avif_new`.
+#[no_mangle]
+pub unsafe extern "C" fn mp4parse_avif_get_grid(
+    parser: *const Mp4parseAvifParser,
+) -> Mp4parseAvifGrid {
+    match parser.as_ref().and_then(|p| p.context().primary_grid()) {
+        Some(g) => Mp4parseAvifGrid {
+            columns: g.columns,
+            rows: g.rows,
+            cell_width: g.cell_width,
+            cell_height: g.cell_height,
+        },
+        None => Mp4parseAvifGrid::default(),
+    }
+}
+
+/// Borrow one coded grid cell in row-major order.
+///
+/// # Safety
+/// The parser and output must be valid for this call. The returned slice is
+/// owned by the parser and remains valid until the parser is freed.
+#[no_mangle]
+pub unsafe extern "C" fn mp4parse_avif_get_grid_cell(
+    parser: *const Mp4parseAvifParser,
+    index: u32,
+    output: *mut Mp4parseByteData,
+) -> Mp4parseStatus {
+    if parser.is_null() || output.is_null() {
+        return Mp4parseStatus::BadArg;
+    }
+    *output = Mp4parseByteData::default();
+    match (*parser).context().grid_cell(index as usize) {
+        Some(bytes) if !bytes.is_empty() => {
+            *output = Mp4parseByteData::with_data(bytes);
+            Mp4parseStatus::Ok
+        }
+        _ => Mp4parseStatus::Invalid,
     }
 }
 

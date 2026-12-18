@@ -104,6 +104,16 @@ static AVIF_AVIS_NO_LOOP: &str = "tests/loop_none.avif";
 static AVIF_AVIS_LOOP_FOREVER: &str = "tests/loop_forever.avif";
 static AVIF_NO_PIXI_IMAGES: &[&str] = &[IMAGE_AVIF_NO_PIXI, IMAGE_AVIF_NO_ALPHA_PIXI];
 static AVIF_UNSUPPORTED_IMAGES: &[&str] = &[
+    "tests/opaque-grid-edge.avif",
+    "tests/grid-cell-icc-match.avif",
+    "tests/grid-cell-icc-mismatch.avif",
+    "tests/grid-idat32.avif",
+    "tests/grid-row-idat.avif",
+    "tests/grid-repeat.avif",
+    "tests/grid-2048-positions.avif",
+    "tests/grid-2050-positions.avif",
+    "tests/grid-2048-positions-one-tile.avif",
+    "tests/grid-2050-positions-one-tile.avif",
     AVIF_A1OP,
     AVIF_CLAP,
     IMAGE_AVIF_CLAP_MISSING_ESSENTIAL,
